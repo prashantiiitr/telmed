@@ -1,0 +1,181 @@
+import Vitals from '../models/Vitals.js';
+import AlertRule from '../models/AlertRule.js';
+import AlertEvent from '../models/AlertEvent.js';
+import User from '../models/User.js';
+import { connection } from '../services/queue.service.js'; // ioredis connection
+import { emitToUser } from '../services/realtime.service.js';
+import { sendMail } from '../services/email.service.js';
+import { info, error as logError } from '../config/logger.js';
+
+/**
+ * Use Redis SET NX to dedupe alerts for the same patient+metric for a window.
+ * @param {string} patientId
+ * @param {string} metric
+ * @param {number} windowSec
+ * @returns {Promise<boolean>} true if we can fire, false if duplicate
+ */
+async function canFireAlert(patientId, metric, windowSec = 300) {
+  try {
+    const key = `alert:lock:${patientId}:${metric}`;
+    // connection is an ioredis client
+    const res = await connection.set(key, '1', 'EX', windowSec, 'NX');
+    return res === 'OK' || res === true; // ioredis may return 'OK' or true depending on server
+  } catch (err) {
+    // on Redis error, allow firing to avoid silent misses
+    logError('Redis set NX error, permitting alert by default', err);
+    return true;
+  }
+}
+
+/**
+ * Helper to get metric value from vitals doc
+ */
+function getMetricValue(vitalsObj, metric) {
+  if (!vitalsObj || typeof vitalsObj !== 'object') return undefined;
+  switch (metric) {
+    case 'heartRate': return vitalsObj.heartRate;
+    case 'temperature': return vitalsObj.temperature;
+    case 'systolic': return vitalsObj.systolic;
+    case 'diastolic': return vitalsObj.diastolic;
+    case 'bloodSugar': return vitalsObj.bloodSugar;
+    case 'weight': return vitalsObj.weight;
+    default: return vitalsObj[metric];
+  }
+}
+
+/**
+ * Evaluate a single vitals document against rules and create AlertEvents as necessary.
+ * This function encapsulates logic and side-effects (DB writes, email, realtime).
+ *
+ * @param {{ vitalsId: string, patientId: string }} data
+ */
+export async function evaluateVitalsJob(data) {
+  const { vitalsId, patientId } = data;
+  if (!vitalsId || !patientId) {
+    throw new Error('Invalid job data: vitalsId and patientId required');
+  }
+
+  // load vitals doc
+  const vitalsDoc = await Vitals.findById(vitalsId).lean();
+  if (!vitalsDoc) {
+    info('Vitals doc not found, skipping', vitalsId);
+    return;
+  }
+
+  // fetch applicable rules: patient-specific -> doctor-specific -> global
+  const patientRules = await AlertRule.find({ $or: [
+    { ownerType: 'patient', ownerId: patientId },
+    // doctor-level rules: find patient's doctor
+    // for simplicity, fetch doctorId from patient record
+    // we will fetch doctor below and include doctor-specific rules
+    { ownerType: 'global' }
+  ], enabled: true }).lean();
+
+  // fetch patient and their doctor
+  const patient = await User.findById(patientId).lean();
+  const doctor = patient && patient.assignedDoctorId ? await User.findById(patient.assignedDoctorId).lean() : null;
+
+  // if doctor exists, fetch doctor-scoped rules and merge
+  let doctorRules = [];
+  if (doctor) {
+    doctorRules = await AlertRule.find({ ownerType: 'doctor', ownerId: doctor._id, enabled: true }).lean();
+  }
+
+  const rules = [...patientRules, ...doctorRules];
+
+  if (!rules || rules.length === 0) {
+    info('No alert rules configured; skipping evaluation for', vitalsId);
+    return;
+  }
+
+  // Evaluate each rule
+  for (const rule of rules) {
+    try {
+      const metricVal = getMetricValue(vitalsDoc.vitals, rule.metric);
+      if (typeof metricVal === 'undefined' || metricVal === null) continue;
+
+      let matched = false;
+
+      if (rule.comparator === '>') {
+        matched = metricVal > rule.value;
+      } else if (rule.comparator === '<') {
+        matched = metricVal < rule.value;
+      } else if (rule.comparator === 'range') {
+        if (rule.value !== null && rule.value2 !== null) {
+          matched = (metricVal < rule.value) || (metricVal > rule.value2);
+        }
+      } else if (rule.comparator === 'delta') {
+        // Simple delta: compare against average of last durationMinutes
+        if (rule.durationMinutes && rule.durationMinutes > 0) {
+          const since = new Date(Date.now() - rule.durationMinutes * 60 * 1000);
+          const recent = await Vitals.find({ patientId, recordedAt: { $gte: since } }).sort({ recordedAt: -1 }).limit(20).lean();
+          const vals = recent.map(r => getMetricValue(r.vitals, rule.metric)).filter(v => typeof v === 'number');
+          if (vals.length > 0) {
+            const avg = vals.reduce((a, b) => a + b, 0) / vals.length;
+            // require rule.value to be a percentage threshold e.g., 0.25 means 25% increase
+            const thresholdPct = rule.value || 0;
+            if (avg > 0 && ((metricVal - avg) / avg) >= thresholdPct) matched = true;
+          }
+        }
+      }
+
+      if (!matched) continue;
+
+      // dedupe with Redis lock
+      const canFire = await canFireAlert(patientId.toString(), rule.metric, rule.durationMinutes && rule.durationMinutes > 0 ? rule.durationMinutes * 60 : 300);
+      if (!canFire) {
+        info('Alert suppressed by dedupe lock', { patientId, metric: rule.metric });
+        continue;
+      }
+
+      // create alert event
+      const alert = new AlertEvent({
+        patientId,
+        doctorId: doctor ? doctor._id : null,
+        metric: rule.metric,
+        value: metricVal,
+        matchedRuleId: rule._id,
+        severity: rule.severity,
+        message: `${rule.metric}=${metricVal} matched ${rule.comparator} ${rule.value}${rule.value2 ? '-' + rule.value2 : ''}`
+      });
+      await alert.save();
+
+      // send email to doctor (best-effort)
+      if (doctor && doctor.email) {
+        try {
+          await sendMail({
+            to: doctor.email,
+            subject: `Alert: ${rule.metric} for patient ${patient.email || patient._id}`,
+            html: `<p>${alert.message}</p><p>Patient: ${patient.email || patient._id}</p>`
+          });
+          alert.sentEmail = true;
+        } catch (err) {
+          logError('Failed to send alert email', err);
+        }
+      }
+
+      // emit realtime event to doctor if connected
+      try {
+        if (doctor && doctor._id) {
+          emitToUser(doctor._id.toString(), 'patient-alert', {
+            alertId: alert._id.toString(),
+            patientId,
+            metric: rule.metric,
+            value: metricVal,
+            severity: rule.severity,
+            message: alert.message,
+            createdAt: alert.createdAt
+          });
+          alert.sentRealtime = true;
+        }
+      } catch (err) {
+        logError('Failed to emit realtime alert', err);
+      }
+
+      await alert.save();
+      info('Alert created', { alertId: alert._id.toString(), patientId, metric: rule.metric, value: metricVal });
+    } catch (err) {
+      logError('Error evaluating rule', err, rule);
+    }
+  } // end for rules
+}
